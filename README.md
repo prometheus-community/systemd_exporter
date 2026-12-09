@@ -107,11 +107,7 @@ Note that a number of unit types are filtered by default
 
 ## Configuration
 
-systemd_exporter allows you to include/exclude systemd units using two filtering approaches:
-
-### Unit-based filtering
-
-You can use `--systemd.collector.unit-include` and `--systemd.collector.unit-exclude` to select units by name. Both options use [RE2](https://github.com/google/re2/wiki/Syntax) regex syntax. For example:
+systemd_exporter allows you to include/exclude some systemd units. You can use `--systemd.collector.unit-include` and `--systemd.collector.unit-exclude` to select wanted units. Both of these options are in [RE2](https://github.com/google/re2/wiki/Syntax) syntax. For example:
 
 ```
 args:
@@ -119,39 +115,23 @@ args:
   - --systemd.collector.unit-exclude=ceph-volume.*\.service
 ```
 
-### Slice-based filtering
+### Filtering by slice
 
-You can use `--systemd.collector.slice-include` and `--systemd.collector.slice-exclude` to filter units based on their systemd slice membership. These flags use literal string matching (not regex) and can be specified multiple times. Slice names can be provided with or without the `.slice` suffix.
-
-```
-args:
-  - --systemd.collector.slice-include=user
-  - --systemd.collector.slice-include=system
-  - --systemd.collector.slice-exclude=machine
-```
-
-#### Slice filtering behavior
-
-- **Include-only mode**: When only `slice-include` flags are present, only units from the specified slices are exported (allowlist mode).
-- **Exclude-only mode**: When only `slice-exclude` flags are present, all units except those from specified slices are exported (denylist mode).
-- **Mixed mode**: When both include and exclude flags are present, units are included by default and filtered by the rules in command-line order.
-
-#### Order-aware filtering
-
-When multiple filter flags are combined, they are processed in the order they appear on the command line. Later rules override earlier ones for matching units. This allows flexible filtering strategies:
+You can also select units by the [slice](https://www.freedesktop.org/software/systemd/man/latest/systemd.slice.html) they are placed in, with `--systemd.collector.slice-include` and `--systemd.collector.slice-exclude`. Like the unit options, both are [RE2](https://github.com/google/re2/wiki/Syntax) expressions that must match the whole slice name, including the `.slice` suffix. For example, to export only the units placed directly in `system.slice` or `myapp.slice`:
 
 ```
 args:
-  # First include user slice, then exclude specific unit
-  - --systemd.collector.slice-include=user
-  - --systemd.collector.unit-exclude=user-1000\.slice
-
-  # First exclude system slice, then re-include specific units from it
-  - --systemd.collector.slice-exclude=system
-  - --systemd.collector.unit-include=ssh\.service|cron\.service
+  - --systemd.collector.slice-include=system\.slice|myapp\.slice
 ```
 
-**Important**: Order matters! A unit-level filter can override a slice-level filter and vice versa, depending on which appears later in the command line.
+The slice options are applied in addition to the unit options: a unit is exported only if it passes all four. The order of the options on the command line does not matter.
+
+Things to be aware of:
+
+* The match is against the slice a unit is placed in directly, not its ancestors. `getty@tty1.service` is in `system-getty.slice`, so `system\.slice` does not select it. Use `system(-.+)?\.slice` to select `system.slice` and every slice nested below it.
+* Only service, socket, mount, swap, scope and slice units are placed in a slice. Other unit types (target, timer, path, device, automount) have an empty slice name, so they are dropped by any `slice-include` that does not match the empty string, and are never dropped by `slice-exclude`. To keep them, add an empty alternative, e.g. `--systemd.collector.slice-include='|myapp\.slice'`.
+* A slice unit is selected by the slice it is placed in, not by its own name: `myapp.slice` is in `-.slice`.
+* Slice filtering costs one extra D-Bus call per scrape for each unit that passes the unit filters.
 
 ## TLS and basic authentication
 

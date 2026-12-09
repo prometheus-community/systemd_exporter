@@ -1,7 +1,6 @@
 ## main / unreleased
 
-* [FEATURE] Add slice-based filtering with `--systemd.collector.slice-include` and `--systemd.collector.slice-exclude` flags
-* [FEATURE] Implement order-aware filter rule processing allowing flexible combinations of slice and unit filters
+* [FEATURE] Add `--systemd.collector.slice-include` and `--systemd.collector.slice-exclude` flags to filter units by slice
 
 ## 0.7.0 / 2025-03-14
 

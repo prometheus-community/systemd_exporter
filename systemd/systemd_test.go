@@ -13,7 +13,194 @@
 
 package systemd
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"regexp"
+	"slices"
+	"testing"
+
+	"github.com/coreos/go-systemd/v22/dbus"
+	godbus "github.com/godbus/dbus/v5"
+)
+
+// fakeSliceConn answers Slice property lookups from a static map and records
+// the units it was asked about.
+type fakeSliceConn struct {
+	slices  map[string]any
+	queried []string
+}
+
+func (f *fakeSliceConn) GetUnitTypePropertyContext(_ context.Context, unit string, unitType string, propertyName string) (*dbus.Property, error) {
+	f.queried = append(f.queried, unit+"/"+unitType+"/"+propertyName)
+	slice, ok := f.slices[unit]
+	if !ok {
+		return nil, errors.New("no such unit")
+	}
+	return &dbus.Property{Name: propertyName, Value: godbus.MakeVariant(slice)}, nil
+}
+
+func newTestCollector(t *testing.T, sliceInclude, sliceExclude string) *Collector {
+	t.Helper()
+	include, err := compileSlicePattern(sliceInclude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclude, err := compileSlicePattern(sliceExclude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Collector{
+		ctx:                 context.Background(),
+		logger:              slog.New(slog.DiscardHandler),
+		sliceIncludePattern: include,
+		sliceExcludePattern: exclude,
+	}
+}
+
+func unitNames(units []dbus.UnitStatus) []string {
+	names := make([]string, 0, len(units))
+	for _, u := range units {
+		names = append(names, u.Name)
+	}
+	return names
+}
+
+func TestFilterUnits(t *testing.T) {
+	units := []dbus.UnitStatus{
+		{Name: "a.service", LoadState: "loaded"},
+		{Name: "b.service", LoadState: "loaded"},
+		{Name: "c.service", LoadState: "not-found"},
+		{Name: "d.device", LoadState: "loaded"},
+	}
+	c := newTestCollector(t, "", "")
+	got := unitNames(c.filterUnits(units, regexp.MustCompile(`^(?:.+)$`), regexp.MustCompile(`^(?:.+\.device|b\.service)$`)))
+	if want := []string{"a.service"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFilterUnitsBySlice(t *testing.T) {
+	units := []dbus.UnitStatus{
+		{Name: "ssh.service"},
+		{Name: "getty@tty1.service"},
+		{Name: "user@1000.service"},
+		{Name: "session-1.scope"},
+		{Name: "docker.socket"},
+		{Name: "myapp.slice"},
+		{Name: "backup.timer"},
+		{Name: "multi-user.target"},
+		{Name: "gone.service"},
+		{Name: "odd.service"},
+	}
+	unitSlices := map[string]any{
+		"ssh.service":        "system.slice",
+		"getty@tty1.service": "system-getty.slice",
+		"user@1000.service":  "user-1000.slice",
+		"session-1.scope":    "user-1000.slice",
+		"docker.socket":      "system.slice",
+		"myapp.slice":        "-.slice",
+		"odd.service":        42, // not a string
+		// gone.service: lookup fails
+	}
+
+	cases := []struct {
+		name    string
+		include string
+		exclude string
+		want    []string
+	}{
+		{
+			name: "no filters keeps everything",
+			want: unitNames(units),
+		},
+		{
+			name:    "include is anchored and exact",
+			include: `system\.slice`,
+			want:    []string{"ssh.service", "docker.socket"},
+		},
+		{
+			name:    "include nested slices",
+			include: `system(-.+)?\.slice`,
+			want:    []string{"ssh.service", "getty@tty1.service", "docker.socket"},
+		},
+		{
+			name:    "include alternation",
+			include: `system\.slice|user-1000\.slice`,
+			want:    []string{"ssh.service", "user@1000.service", "session-1.scope", "docker.socket"},
+		},
+		{
+			name:    "include with empty alternative keeps units without a slice",
+			include: `|-\.slice`,
+			want:    []string{"myapp.slice", "backup.timer", "multi-user.target", "gone.service", "odd.service"},
+		},
+		{
+			name:    "exclude keeps units without a slice",
+			exclude: `system.*\.slice`,
+			want:    []string{"user@1000.service", "session-1.scope", "myapp.slice", "backup.timer", "multi-user.target", "gone.service", "odd.service"},
+		},
+		{
+			name:    "exclude wins over include",
+			include: `.+\.slice`,
+			exclude: `user-.+\.slice`,
+			want:    []string{"ssh.service", "getty@tty1.service", "docker.socket", "myapp.slice"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestCollector(t, tc.include, tc.exclude)
+			conn := &fakeSliceConn{slices: unitSlices}
+			got := unitNames(c.filterUnitsBySlice(conn, units))
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFilterUnitsBySliceQueries(t *testing.T) {
+	units := []dbus.UnitStatus{
+		{Name: "ssh.service"},
+		{Name: "backup.timer"},
+		{Name: "docker.socket"},
+	}
+	unitSlices := map[string]any{"ssh.service": "system.slice", "docker.socket": "system.slice"}
+
+	t.Run("no dbus calls when disabled", func(t *testing.T) {
+		conn := &fakeSliceConn{slices: unitSlices}
+		newTestCollector(t, "", "").filterUnitsBySlice(conn, units)
+		if len(conn.queried) != 0 {
+			t.Errorf("unexpected queries: %v", conn.queried)
+		}
+	})
+
+	t.Run("one typed call per unit that can have a slice", func(t *testing.T) {
+		conn := &fakeSliceConn{slices: unitSlices}
+		newTestCollector(t, `system\.slice`, "").filterUnitsBySlice(conn, units)
+		want := []string{"ssh.service/Service/Slice", "docker.socket/Socket/Slice"}
+		if !slices.Equal(conn.queried, want) {
+			t.Errorf("queried %v, want %v", conn.queried, want)
+		}
+	})
+}
+
+func TestCompileSlicePattern(t *testing.T) {
+	if re, err := compileSlicePattern(""); re != nil || err != nil {
+		t.Errorf("empty expression: got (%v, %v), want (nil, nil)", re, err)
+	}
+	if _, err := compileSlicePattern("("); err == nil {
+		t.Error("invalid expression: expected error, got nil")
+	}
+	re, err := compileSlicePattern(`system\.slice`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if re.MatchString("system.slice.d") || !re.MatchString("system.slice") {
+		t.Errorf("pattern %v is not anchored", re)
+	}
+}
 
 func TestParseSystemdVersion(t *testing.T) {
 	cases := []struct {

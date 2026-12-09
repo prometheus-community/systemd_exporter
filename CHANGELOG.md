@@ -1,6 +1,6 @@
 ## main / unreleased
 
-* [FEATURE] Add `--systemd.collector.slice-include` and `--systemd.collector.slice-exclude` flags to filter units by slice
+* [FEATURE] Add `--systemd.collector.slice-include` and `--systemd.collector.slice-exclude` flags to filter units by slice #189
 
 ## 0.7.0 / 2025-03-14
 

@@ -115,6 +115,24 @@ args:
   - --systemd.collector.unit-exclude=ceph-volume.*\.service
 ```
 
+### Filtering by slice
+
+You can also select units by the [slice](https://www.freedesktop.org/software/systemd/man/latest/systemd.slice.html) they are placed in, with `--systemd.collector.slice-include` and `--systemd.collector.slice-exclude`. Like the unit options, both are [RE2](https://github.com/google/re2/wiki/Syntax) expressions that must match the whole slice name, including the `.slice` suffix. For example, to export only the units placed directly in `system.slice` or `myapp.slice`:
+
+```
+args:
+  - --systemd.collector.slice-include=system\.slice|myapp\.slice
+```
+
+The slice options are applied in addition to the unit options: a unit is exported only if it passes all four. The order of the options on the command line does not matter.
+
+Things to be aware of:
+
+* The match is against the slice a unit is placed in directly, not its ancestors. `getty@tty1.service` is in `system-getty.slice`, so `system\.slice` does not select it. Use `system(-.+)?\.slice` to select `system.slice` and every slice nested below it.
+* Only service, socket, mount, swap, scope and slice units are placed in a slice. Other unit types (target, timer, path, device, automount) have an empty slice name, so they are dropped by any `slice-include` that does not match the empty string, and are never dropped by `slice-exclude`. To keep them, add an empty alternative, e.g. `--systemd.collector.slice-include='|myapp\.slice'`.
+* A slice unit is selected by the slice it is placed in, not by its own name: `myapp.slice` is in `-.slice`.
+* Slice filtering costs one extra D-Bus call per scrape for each unit that passes the unit filters.
+
 ## TLS and basic authentication
 
 The systemd Exporter supports TLS and basic authentication.

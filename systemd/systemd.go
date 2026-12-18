@@ -38,6 +38,8 @@ const watchdogSubsystem = "watchdog"
 var (
 	unitInclude               = kingpin.Flag("systemd.collector.unit-include", "Regexp of systemd units to include. Units must both match include and not match exclude to be included.").Default(".+").String()
 	unitExclude               = kingpin.Flag("systemd.collector.unit-exclude", "Regexp of systemd units to exclude. Units must both match include and not match exclude to be included.").Default(".+\\.(device)").String()
+	sliceInclude              = kingpin.Flag("systemd.collector.slice-include", "Regexp of systemd slices to include. Units must both be in a slice matching include and not be in a slice matching exclude to be included. Disabled when empty.").Default("").String()
+	sliceExclude              = kingpin.Flag("systemd.collector.slice-exclude", "Regexp of systemd slices to exclude. Units must both be in a slice matching include and not be in a slice matching exclude to be included. Disabled when empty.").Default("").String()
 	systemdPrivate            = kingpin.Flag("systemd.collector.private", "Establish a private, direct connection to systemd without dbus.").Bool()
 	systemdUser               = kingpin.Flag("systemd.collector.user", "Connect to the user systemd instance.").Bool()
 	enableRestartsMetrics     = kingpin.Flag("systemd.collector.enable-restart-count", "Enables service restart count metrics. This feature only works with systemd 235 and above.").Bool()
@@ -93,6 +95,38 @@ type Collector struct {
 
 	unitIncludePattern *regexp.Regexp
 	unitExcludePattern *regexp.Regexp
+
+	// sliceIncludePattern and sliceExcludePattern are nil when the
+	// corresponding flag is not set.
+	sliceIncludePattern *regexp.Regexp
+	sliceExcludePattern *regexp.Regexp
+}
+
+// sliceUnitTypes maps the unit types that systemd places in a slice to the
+// name of the D-Bus interface exposing their Slice property. Other unit
+// types (target, timer, path, device, automount, ...) have no slice.
+var sliceUnitTypes = map[string]string{
+	"mount":   "Mount",
+	"scope":   "Scope",
+	"service": "Service",
+	"slice":   "Slice",
+	"socket":  "Socket",
+	"swap":    "Swap",
+}
+
+// unitTypePropertyGetter is the subset of dbus.Conn needed to look up the
+// slice of a unit.
+type unitTypePropertyGetter interface {
+	GetUnitTypePropertyContext(ctx context.Context, unit string, unitType string, propertyName string) (*dbus.Property, error)
+}
+
+// compileSlicePattern compiles an anchored slice filter. An empty expression
+// disables the filter and returns nil.
+func compileSlicePattern(expr string) (*regexp.Regexp, error) {
+	if expr == "" {
+		return nil, nil
+	}
+	return regexp.Compile(fmt.Sprintf("^(?:%s)$", expr))
 }
 
 // NewCollector returns a new Collector exposing systemd statistics.
@@ -233,6 +267,14 @@ func NewCollector(logger *slog.Logger) (*Collector, error) {
 	)
 	unitIncludePattern := regexp.MustCompile(fmt.Sprintf("^(?:%s)$", *unitInclude))
 	unitExcludePattern := regexp.MustCompile(fmt.Sprintf("^(?:%s)$", *unitExclude))
+	sliceIncludePattern, err := compileSlicePattern(*sliceInclude)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --systemd.collector.slice-include: %w", err)
+	}
+	sliceExcludePattern, err := compileSlicePattern(*sliceExclude)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --systemd.collector.slice-exclude: %w", err)
+	}
 
 	// TODO: Build a custom handler to pass in the scrape http context.
 	ctx := context.TODO()
@@ -263,6 +305,8 @@ func NewCollector(logger *slog.Logger) (*Collector, error) {
 		ipEgressPackets:               ipEgressPackets,
 		unitIncludePattern:            unitIncludePattern,
 		unitExcludePattern:            unitExcludePattern,
+		sliceIncludePattern:           sliceIncludePattern,
+		sliceExcludePattern:           sliceExcludePattern,
 		watchdogEnabled:               watchdogEnabled,
 		watchdogLastPingMonotonic:     watchdogLastPingMonotonic,
 		watchdogLastPingTimestamp:     watchdogLastPingTimestamp,
@@ -340,6 +384,7 @@ func (c *Collector) collect(ch chan<- prometheus.Metric) error {
 	c.logger.Debug("systemd ListUnits took", "seconds", time.Since(begin).Seconds())
 	begin = time.Now()
 	units := c.filterUnits(allUnits, c.unitIncludePattern, c.unitExcludePattern)
+	units = c.filterUnitsBySlice(conn, units)
 	c.logger.Debug("systemd filterUnits took", "seconds", time.Since(begin).Seconds())
 
 	var wg sync.WaitGroup
@@ -767,6 +812,52 @@ func (c *Collector) filterUnits(units []dbus.UnitStatus, includePattern, exclude
 	}
 
 	return filtered
+}
+
+// filterUnitsBySlice drops the units that are not in a slice selected by the
+// slice include and exclude patterns. It is a no-op, and makes no D-Bus
+// calls, when neither pattern is set.
+func (c *Collector) filterUnitsBySlice(conn unitTypePropertyGetter, units []dbus.UnitStatus) []dbus.UnitStatus {
+	if c.sliceIncludePattern == nil && c.sliceExcludePattern == nil {
+		return units
+	}
+
+	filtered := make([]dbus.UnitStatus, 0, len(units))
+	for _, unit := range units {
+		slice := c.unitSlice(conn, unit)
+		if (c.sliceIncludePattern == nil || c.sliceIncludePattern.MatchString(slice)) &&
+			(c.sliceExcludePattern == nil || !c.sliceExcludePattern.MatchString(slice)) {
+
+			filtered = append(filtered, unit)
+		} else {
+			c.logger.Debug("Ignoring unit by slice", "unit", unit.Name, "slice", slice)
+		}
+	}
+
+	return filtered
+}
+
+// unitSlice returns the name of the slice the unit is placed in, or an empty
+// string if the unit has no slice or it could not be determined.
+func (c *Collector) unitSlice(conn unitTypePropertyGetter, unit dbus.UnitStatus) string {
+	dbusType, ok := sliceUnitTypes[parseUnitType(unit)]
+	if !ok {
+		return ""
+	}
+
+	prop, err := conn.GetUnitTypePropertyContext(c.ctx, unit.Name, dbusType, "Slice")
+	if err != nil {
+		c.logger.Debug("Failed to get slice of unit", "unit", unit.Name, "err", err)
+		return ""
+	}
+
+	slice, ok := prop.Value.Value().(string)
+	if !ok {
+		c.logger.Debug("Slice property is not a string", "unit", unit.Name)
+		return ""
+	}
+
+	return slice
 }
 
 func (c *Collector) collectWatchdogMetrics(conn *dbus.Conn, ch chan<- prometheus.Metric) error {

@@ -31,7 +31,7 @@ spec:
           privileged: true
         args:
         - --log.level=info
-        - --collector.unit-include=kubelet.service|docker.service
+        - --systemd.collector.unit-include=kubelet.service|docker.service
         ports:
         - name: metrics
           containerPort: 9558
